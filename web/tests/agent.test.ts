@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SpotifyAuth } from "../src/spotify/auth";
 import { SpotifyClient } from "../src/spotify/http";
-import { AgentError, chatCompletionsUrl, LlmClient, stripReasoning, type ChatMessage, type ChatModel, type Completion } from "../src/agent/llm";
+import { AgentError, chatCompletionsUrl, isLoopbackUrl, LlmClient, stripReasoning, type ChatMessage, type ChatModel, type Completion } from "../src/agent/llm";
 import { runTurn, type AgentEvent } from "../src/agent/loop";
 import { SYSTEM_PROMPT } from "../src/agent/prompt";
 import { READ_TOOLS, toolDefinitions } from "../src/tools";
@@ -262,6 +262,44 @@ describe("LlmClient", () => {
     expect((await rejection(complete(() => json({ choices: [] })), AgentError)).code).toBe("LLM_BAD_RESPONSE");
     const unreachable = new LlmClient({ baseUrl: LLM_BASE, model: "m", fetch: async () => { throw new TypeError("Failed to fetch"); } });
     expect((await rejection(unreachable.complete([], []), AgentError)).code).toBe("LLM_UNREACHABLE");
+  });
+
+  it("says what to check when the server is unreachable: LM Studio only for a local one", async () => {
+    const message = async (baseUrl: string, local?: boolean) => {
+      const client = new LlmClient({ baseUrl, model: "m", local, fetch: async () => { throw new TypeError("Load failed"); } });
+      const error = await rejection(client.complete([], []), AgentError);
+      expect(error.code).toBe("LLM_UNREACHABLE");
+      return error.message;
+    };
+    for (const baseUrl of ["http://localhost:1234/v1", "http://127.0.0.1:1234/v1", "http://[::1]:1234/v1"]) {
+      expect(await message(baseUrl)).toContain("Is LM Studio running");
+    }
+    // The local preset, on another machine of the user's network.
+    expect(await message(LLM_BASE, true)).toContain("Is LM Studio running");
+    for (const baseUrl of ["https://sponsored.example.workers.dev/v1", "https://api.example.com/v1"]) {
+      const text = await message(baseUrl);
+      expect(text).not.toContain("LM Studio");
+      expect(text).toMatch(/connection to the LLM server was lost.*could not be reached.*keep the screen awake and stay in this tab/);
+    }
+    expect(isLoopbackUrl("https://localhost.example.com/v1")).toBe(false);
+    expect(isLoopbackUrl("not a url")).toBe(false);
+  });
+
+  it("reports a connection cut while the answer arrives as unreachable, and a stop then as a stop", async () => {
+    const cut = (beforeError: () => void = () => {}) =>
+      fakeFetch(() => new Response(new ReadableStream({
+        pull(controller) {
+          beforeError();
+          controller.error(new TypeError("Load failed"));
+        },
+      }, { highWaterMark: 0 }))).fetch;
+    const lost = new LlmClient({ baseUrl: LLM_BASE, model: "m", fetch: cut() });
+    expect((await rejection(lost.complete([], []), AgentError)).code).toBe("LLM_UNREACHABLE");
+    const controller = new AbortController();
+    const stopped = new LlmClient({ baseUrl: LLM_BASE, model: "m", fetch: cut(() => controller.abort()) });
+    expect((await rejection(stopped.complete([], [], controller.signal), AgentError)).code).toBe("CANCELLED");
+    const html = new LlmClient({ baseUrl: LLM_BASE, model: "m", fetch: async () => new Response("<html>") });
+    expect((await rejection(html.complete([], []), AgentError)).code).toBe("LLM_BAD_RESPONSE");
   });
 
   it("requires configuration", () => {

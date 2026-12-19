@@ -31,6 +31,13 @@ describe("providers", () => {
     ]);
   });
 
+  it("blames LM Studio for a lost connection only with the local model", async () => {
+    const fetch = async () => { throw new TypeError("Load failed"); };
+    const [local, hosted] = buildProviders(config, fetch);
+    await expect(local!.create(null).complete([], [])).rejects.toThrow("LM Studio");
+    await expect(hosted!.create("key").complete([], [])).rejects.toThrow(/^The connection to the LLM server was lost/);
+  });
+
   it("reads a comma-separated list of hosted models, and needs both a URL and a model", () => {
     const env = (vars: Record<string, string>) => loadConfig(vars as unknown as ImportMetaEnv, "http://127.0.0.1:5173");
     expect(env({ VITE_HOSTED_LLM_BASE_URL: HOSTED, VITE_HOSTED_LLM_MODEL: " gemini-3.8-flash, gemini-3.5-flash-lite,,gemini-3.8-flash " }).hostedLlms).toEqual([

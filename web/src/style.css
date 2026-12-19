@@ -769,7 +769,9 @@ textarea::placeholder {
 }
 
 .msg.user {
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
 }
 
 .bubble {
@@ -815,6 +817,23 @@ textarea::placeholder {
 .msg:hover .msg-actions,
 .msg-actions:focus-within {
   opacity: 1;
+}
+
+.msg-actions button {
+  font-size: 0.8em;
+}
+
+/* Touch screens: nothing to hover, and targets a finger can hit. */
+@media (hover: none) {
+  .msg-actions {
+    opacity: 1;
+  }
+
+  .msg-actions button,
+  button.retry {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 .msg.note .avatar {

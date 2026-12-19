@@ -90,7 +90,7 @@ export function buildProviders(
       requiresKey: false,
       keyId: null,
       host: hostOf(config.llmBaseUrl),
-      create: () => new LlmClient({ baseUrl: config.llmBaseUrl, model: config.llmModel, fetch }),
+      create: () => new LlmClient({ baseUrl: config.llmBaseUrl, model: config.llmModel, fetch, local: true }),
     });
   }
   for (const hosted of config.hostedLlms) {

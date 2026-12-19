@@ -65,6 +65,9 @@ export interface LlmOptions {
   /** Extra headers a provider needs (e.g. Anthropic's for calls from a browser). Cannot replace the key or
    * the content type. */
   headers?: Record<string, string>;
+  /** The user's own server (LM Studio, Ollama), maybe on another machine of their network: errors can say what to
+   * check there. By default, only when the URL points to this computer. */
+  local?: boolean;
   sleep?: (ms: number) => Promise<void>;
   /** Retries after 429 (rate limit) or 503/529 (overloaded). */
   maxRetries?: number;
@@ -97,6 +100,21 @@ export function chatCompletionsUrl(baseUrl: string): string {
   return url.toString();
 }
 
+/** Whether a URL points to this computer (localhost, 127.x.x.x, or ::1). */
+export function isLoopbackUrl(url: string): boolean {
+  try {
+    // URL keeps the brackets of IPv6 hosts and normalizes the other spellings of these addresses.
+    return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+const UNREACHABLE_LOCAL = "Cannot reach the LLM server. Is LM Studio running and reachable?";
+const UNREACHABLE_REMOTE =
+  "The connection to the LLM server was lost, or the server could not be reached. On a phone, keep the screen " +
+  "awake and stay in this tab while the assistant works: locking the screen or switching apps can interrupt it.";
+
 export class LlmClient implements ChatModel {
   private readonly url: string;
   private readonly model: string;
@@ -104,6 +122,7 @@ export class LlmClient implements ChatModel {
   private readonly timeoutMs: number;
   private readonly apiKey: string | null;
   private readonly extraHeaders: Record<string, string>;
+  private readonly local: boolean;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly maxRetries: number;
   private callCounter = 0;
@@ -120,6 +139,7 @@ export class LlmClient implements ChatModel {
     this.extraHeaders = Object.fromEntries(
       Object.entries(options.headers ?? {}).filter(([name]) => !PROTECTED_HEADERS.has(name.toLowerCase())),
     );
+    this.local = options.local ?? isLoopbackUrl(this.url);
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.maxRetries = options.maxRetries ?? 3;
   }
@@ -144,6 +164,17 @@ export class LlmClient implements ChatModel {
     }
   }
 
+  /** Why a request got no (complete) response: stopped by the user, too slow, or the connection failed. */
+  private connectionError(exc: unknown, signal: AbortSignal | undefined, timeout: AbortSignal): AgentError {
+    if (signal?.aborted) return new AgentError("CANCELLED", "Stopped.");
+    if (timeout.aborted) {
+      return new AgentError("LLM_TIMEOUT", `The model did not answer within ${Math.round(this.timeoutMs / 1000)} s.`);
+    }
+    return new AgentError("LLM_UNREACHABLE", this.local ? UNREACHABLE_LOCAL : UNREACHABLE_REMOTE, {
+      error: exc instanceof Error ? exc.name : "unknown",
+    });
+  }
+
   private async completeOnce(messages: ChatMessage[], tools: ToolDefinition[], signal?: AbortSignal): Promise<Completion> {
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -165,13 +196,7 @@ export class LlmClient implements ChatModel {
         signal: combined,
       });
     } catch (exc) {
-      if (signal?.aborted) throw new AgentError("CANCELLED", "Stopped.");
-      if (timeout.aborted) {
-        throw new AgentError("LLM_TIMEOUT", `The model did not answer within ${Math.round(this.timeoutMs / 1000)} s.`);
-      }
-      throw new AgentError("LLM_UNREACHABLE", "Cannot reach the LLM server. Is LM Studio running and reachable?", {
-        error: exc instanceof Error ? exc.name : "unknown",
-      });
+      throw this.connectionError(exc, signal, timeout);
     }
 
     let body: Record<string, unknown> | null = null;
@@ -179,8 +204,9 @@ export class LlmClient implements ChatModel {
       const parsed = (await resp.json()) as unknown;
       // Gemini's OpenAI-compatible endpoint wraps error bodies in an array.
       body = (Array.isArray(parsed) ? parsed[0] : parsed) as Record<string, unknown>;
-    } catch {
-      // Handled below.
+    } catch (exc) {
+      // Not JSON (a SyntaxError): handled below. Anything else cut the connection while the answer was arriving.
+      if (resp.ok && !(exc instanceof SyntaxError)) throw this.connectionError(exc, signal, timeout);
     }
     if (!resp.ok) {
       const error = body?.error;

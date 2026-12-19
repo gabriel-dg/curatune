@@ -14,6 +14,7 @@ import { addConfirmCard } from "./add-card";
 import { withAppPrefix } from "./app-messages";
 import { brandMark } from "./brand";
 import { writeCard } from "./cards";
+import { copyButton } from "./copy";
 import { h } from "./dom";
 import { icon, type IconName } from "./icons";
 import { hostedDataNotice, pickProvider, SPOTIFY_AI_TERMS, type LlmSettings, type ProviderOption } from "./llm-providers";
@@ -21,6 +22,7 @@ import { renderMarkdown } from "./markdown";
 import type { DismissedNotices } from "./notice-prefs";
 import { planCard } from "./plan-card";
 import { addLabel, stepStatus } from "./step-status";
+import { keepScreenAwake } from "./wake-lock";
 
 export interface PlaylistContext {
   id: string;
@@ -138,6 +140,8 @@ export class ChatView {
   private timer: ReturnType<typeof setInterval> | null = null;
   private thinking: HTMLElement | null = null;
   private steps: HTMLElement | null = null;
+  /** Holds the Retry button on the last failed turn's card, until the next turn starts. */
+  private retryActions: HTMLElement | null = null;
 
   constructor(options: { providers: ProviderOption[]; settings: LlmSettings; ctx: ToolContext; backups: KeyValueStore; activity: ActivityLog; dismissedNotices: DismissedNotices }) {
     this.providers = options.providers;
@@ -382,20 +386,32 @@ export class ChatView {
   }
 
   private assistantMessage(content: string, note = false): HTMLElement {
-    const copy = h("button", { class: "ghost tiny", attrs: { title: "Copy", "aria-label": "Copy answer" } }, [icon("copy", 14)]);
-    copy.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(content);
-        copy.replaceChildren(icon("check", 14));
-        setTimeout(() => copy.replaceChildren(icon("copy", 14)), 1500);
-      } catch {
-        // Clipboard access denied: nothing to do.
-      }
-    });
     return h("div", { class: `msg assistant${note ? " note" : ""}` }, [
       h("div", { class: "avatar" }, [icon("sparkle", 16)]),
-      h("div", { class: "msg-body" }, [h("div", { class: "md" }, [renderMarkdown(content)]), note ? null : h("div", { class: "msg-actions" }, [copy])]),
+      h("div", { class: "msg-body" }, [h("div", { class: "md" }, [renderMarkdown(content)]), note ? null : h("div", { class: "msg-actions" }, [copyButton(content, "Copy answer")])]),
     ]);
+  }
+
+  private userMessage(text: string, context: PlaylistContext | null): HTMLElement {
+    return h("div", { class: "msg user" }, [
+      h("div", { class: "bubble" }, [context ? h("div", { class: "bubble-context", text: `About "${context.name}"` }) : null, h("div", { text })]),
+      h("div", { class: "msg-actions" }, [copyButton(text, "Copy message")]),
+    ]);
+  }
+
+  /** Why a turn failed or stopped. With `retry`, a button sends the message again, about the same playlist. */
+  private failureCard(message: string, stopped: boolean, retry: { text: string; context: PlaylistContext | null } | null): HTMLElement {
+    const card = h("div", { class: `card ${stopped ? "muted-card" : "error-card"}` }, [h("div", { text: message })]);
+    if (retry) {
+      const onClick = () => {
+        if (this.controller) return;
+        card.remove();
+        void this.send(retry);
+      };
+      this.retryActions = h("div", { class: "card-actions" }, [h("button", { class: "small retry", on: { click: onClick } }, [icon("refresh", 15), "Retry"])]);
+      card.append(this.retryActions);
+    }
+    return card;
   }
 
   private stepsGroup(): HTMLElement {
@@ -436,8 +452,10 @@ export class ChatView {
 
   // --- Sending --------------------------------------------------------------------------------------
 
-  async send(): Promise<void> {
-    const text = this.input.value.trim();
+  /** Sends what is in the composer or, with `retry`, a message whose turn failed and was dropped from the
+   * history: its bubble is still in the transcript, so it is not added again, and the composer is left alone. */
+  async send(retry?: { text: string; context: PlaylistContext | null }): Promise<void> {
+    const text = retry ? retry.text : this.input.value.trim();
     if (!text || this.controller) return;
     const current = this.currentModel();
     if ("problem" in current) {
@@ -445,14 +463,15 @@ export class ChatView {
       return;
     }
     const model = current.model;
-    this.input.value = "";
-    const context = this.context;
+    const context = retry ? retry.context : this.context;
     this.steps = null;
-    this.append(
-      h("div", { class: "msg user" }, [
-        h("div", { class: "bubble" }, [context ? h("div", { class: "bubble-context", text: `About "${context.name}"` }) : null, h("div", { text })]),
-      ]),
-    );
+    // Only the last message can be retried: an older one would run out of order.
+    this.retryActions?.remove();
+    this.retryActions = null;
+    if (!retry) {
+      this.input.value = "";
+      this.append(this.userMessage(text, context));
+    }
     this.setBusy(true);
     this.controller = new AbortController();
     const stepRows = new Map<string, HTMLElement>();
@@ -527,6 +546,7 @@ export class ChatView {
       }
     };
 
+    const letScreenSleep = keepScreenAwake();
     try {
       const signal = this.controller.signal;
       const result = await runTurn(this.history, content, {
@@ -572,8 +592,10 @@ export class ChatView {
           : `Unexpected error; see the browser console. ${keptNote}`;
       if (!(exc instanceof AgentError || exc instanceof CuratuneError)) console.error(exc);
       this.steps = null;
-      this.append(h("div", { class: `card ${stopped ? "muted-card" : "error-card"}`, text: message }));
+      // After a write, sending the message again could repeat it (e.g. create the playlist twice): no Retry.
+      this.append(this.failureCard(message, stopped, stats.wrote ? null : { text, context }));
     } finally {
+      letScreenSleep();
       this.hideThinking();
       this.controller = null;
       this.setBusy(false);
